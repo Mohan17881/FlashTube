@@ -95,13 +95,14 @@ app = FastAPI(
 # Set ALLOWED_ORIGINS (comma-separated) in backend/.env for production,
 # e.g. ALLOWED_ORIGINS=https://your-app.vercel.app,http://localhost:5173
 ALLOWED_ORIGINS = [
-    origin.strip()
+    cleaned
     for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
-    if origin.strip()
+    if (cleaned := origin.strip().strip("\"'").strip().rstrip("/"))
 ]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"^https://.*\.netlify\.app$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
