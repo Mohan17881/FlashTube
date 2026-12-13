@@ -1,0 +1,382 @@
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import List, Literal
+from urllib.parse import urlparse
+from uuid import UUID
+
+import asyncpg
+import jwt
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field, HttpUrl
+from jwt import PyJWKClient
+
+from services.ai_service import FlashcardAIService
+from services.transcript_service import YouTubeTranscriptService
+
+load_dotenv()
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+NEON_AUTH_BASE_URL = os.getenv("NEON_AUTH_BASE_URL")
+NEON_AUTH_JWKS_URL = os.getenv("NEON_AUTH_JWKS_URL")
+
+
+def _auth_origin(base_url: str | None) -> str | None:
+    if not base_url:
+        return None
+    parsed = urlparse(base_url)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+NEON_AUTH_ORIGIN = _auth_origin(NEON_AUTH_BASE_URL)
+
+# 1. Initialize services once at startup
+transcript_service = YouTubeTranscriptService()
+ai_service = FlashcardAIService()
+
+db_pool: asyncpg.Pool | None = None
+bearer_scheme = HTTPBearer(auto_error=False)
+jwks_client = PyJWKClient(NEON_AUTH_JWKS_URL) if NEON_AUTH_JWKS_URL else None
+
+
+async def _init_connection(connection: asyncpg.Connection) -> None:
+    await connection.set_type_codec(
+        "jsonb",
+        encoder=json.dumps,
+        decoder=json.loads,
+        schema="pg_catalog",
+    )
+    await connection.set_type_codec(
+        "json",
+        encoder=json.dumps,
+        decoder=json.loads,
+        schema="pg_catalog",
+    )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global db_pool
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is missing from environment variables.")
+    if not NEON_AUTH_JWKS_URL or not NEON_AUTH_ORIGIN:
+        raise RuntimeError(
+            "NEON_AUTH_BASE_URL and NEON_AUTH_JWKS_URL are required."
+        )
+
+    db_pool = await asyncpg.create_pool(
+        DATABASE_URL,
+        min_size=1,
+        max_size=10,
+        statement_cache_size=0,
+        init=_init_connection,
+    )
+    try:
+        yield
+    finally:
+        await db_pool.close()
+        db_pool = None
+
+
+app = FastAPI(
+    title="YouTube Flashcard Generator API",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+# 2. Enable CORS so your React/Vite/Next.js frontend can make requests.
+# Set ALLOWED_ORIGINS (comma-separated) in backend/.env for production,
+# e.g. ALLOWED_ORIGINS=https://your-app.vercel.app,http://localhost:5173
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
+    if origin.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# 3. Request & Response Schemas
+class GenerateRequest(BaseModel):
+    youtube_url: HttpUrl = Field(..., examples=["https://youtube.com"])
+    card_range: Literal["1-5", "1-10"] = "1-10"
+    languages: List[str] = Field(default=["en", "en-US", "en-GB"])
+
+
+class FlashcardOut(BaseModel):
+    question: str
+    answer: str
+    difficulty: Literal["easy", "medium", "hard"]
+    topic_tag: str
+
+
+class FollowUpRequest(BaseModel):
+    question: str
+    answer: str
+    topic_tag: str = ""
+    video_summary: str = ""
+    user_prompt: str
+
+
+class FollowUpResponse(BaseModel):
+    headline: str
+    points: List[str] = Field(default_factory=list)
+    tip: str = ""
+
+
+class ConversationSummary(BaseModel):
+    id: UUID
+    title: str
+    card_range: str
+    created_at: datetime
+
+
+class ConversationDetail(BaseModel):
+    id: UUID
+    title: str
+    youtube_url: str
+    video_id: str
+    card_range: str
+    video_summary: str
+    flashcards: List[FlashcardOut]
+    created_at: datetime
+
+
+# 4. Auth dependency
+def _get_pool() -> asyncpg.Pool:
+    if db_pool is None:
+        raise HTTPException(status_code=503, detail="Database connection is not ready.")
+    return db_pool
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> str:
+    unauthorized = HTTPException(
+        status_code=401,
+        detail="Not authenticated",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise unauthorized
+    if jwks_client is None:
+        raise HTTPException(status_code=500, detail="Neon Auth JWKS is not configured.")
+
+    token = credentials.credentials
+    try:
+        signing_key = await asyncio.to_thread(
+            jwks_client.get_signing_key_from_jwt, token
+        )
+        # Cryptographic verification only (EdDSA signature via JWKS + exp).
+        # iss/aud are deliberately not matched: when Neon Auth is proxied
+        # through http://localhost:5173 the JWT iss/aud claims carry that
+        # origin instead of NEON_AUTH_BASE_URL, so strict string matching
+        # rejects otherwise valid 200-OK tokens from /token.
+        payload = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["EdDSA"],
+            # Tolerate minor clock drift between Neon Auth's servers and
+            # this machine so freshly minted tokens (iat slightly in the
+            # future) are not rejected as immature.
+            leeway=60,
+            options={
+                "require": ["exp", "sub"],
+                "verify_aud": False,
+                "verify_iss": False,
+                "verify_exp": True,
+            },
+        )
+    except jwt.PyJWTError as exc:
+        print(f"[auth] JWT verification failed: {exc!r}", flush=True)
+        raise unauthorized from exc
+    except Exception as exc:
+        print(f"[auth] JWT verification failed (unexpected): {exc!r}", flush=True)
+        raise unauthorized from exc
+
+    user_id = payload.get("sub")
+    if not user_id:
+        raise unauthorized
+    return str(user_id)
+
+
+def _build_title(video_summary: str, youtube_url: str) -> str:
+    text = " ".join((video_summary or "").split())
+    if text:
+        first_sentence = text.split(".")[0].strip()
+        if first_sentence:
+            return first_sentence[:120]
+    return f"Study deck for {youtube_url[:120]}"
+
+
+# 5. API Routes
+@app.get("/health")
+async def health_check():
+    return {"status": "ok"}
+
+
+@app.post(
+    "/api/v1/flashcards/generate",
+    response_model=ConversationDetail,
+    status_code=201,
+)
+async def generate_flashcards_endpoint(
+    payload: GenerateRequest,
+    user_id: str = Depends(get_current_user),
+):
+    url_str = str(payload.youtube_url)
+
+    try:
+        video_id = transcript_service.extract_video_id(url_str)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        transcript_chunks = await transcript_service.get_transcript_chunks(
+            youtube_url=url_str,
+            languages=payload.languages,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    try:
+        deck = await ai_service.generate_flashcards(
+            transcript_chunks, card_range=payload.card_range
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to generate flashcards: {exc}"
+        ) from exc
+
+    title = _build_title(deck["video_summary"], url_str)
+
+    try:
+        row = await _get_pool().fetchrow(
+            """
+            INSERT INTO public.conversations
+                (user_id, title, youtube_url, video_id, card_range, video_summary, flashcards)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id, title, youtube_url, video_id, card_range,
+                      video_summary, flashcards, created_at
+            """,
+            user_id,
+            title,
+            url_str,
+            video_id,
+            payload.card_range,
+            deck["video_summary"],
+            deck["flashcards"],
+        )
+    except asyncpg.exceptions.ForeignKeyViolationError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated user is not available in Neon Auth.",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to save conversation: {exc}"
+        ) from exc
+
+    return ConversationDetail(**dict(row))
+
+
+@app.post("/api/v1/flashcards/followup", response_model=FollowUpResponse)
+async def flashcard_followup(
+    payload: FollowUpRequest,
+    _user_id: str = Depends(get_current_user),
+):
+    try:
+        result = await ai_service.explain_flashcard(
+            question=payload.question,
+            answer=payload.answer,
+            topic_tag=payload.topic_tag,
+            video_summary=payload.video_summary,
+            user_prompt=payload.user_prompt,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to generate follow-up: {exc}"
+        ) from exc
+
+    if isinstance(result, dict):
+        return {
+            "headline": result.get("headline", ""),
+            "points": result.get("points", []),
+            "tip": result.get("tip", ""),
+        }
+    return {
+        "headline": result.headline,
+        "points": result.points,
+        "tip": result.tip,
+    }
+
+
+@app.get("/api/v1/conversations", response_model=List[ConversationSummary])
+async def list_conversations(user_id: str = Depends(get_current_user)):
+    rows = await _get_pool().fetch(
+        """
+        SELECT id, title, card_range, created_at
+        FROM public.conversations
+        WHERE user_id = $1
+        ORDER BY created_at DESC
+        """,
+        user_id,
+    )
+    return [ConversationSummary(**dict(row)) for row in rows]
+
+
+@app.get(
+    "/api/v1/conversations/{conversation_id}",
+    response_model=ConversationDetail,
+)
+async def get_conversation(
+    conversation_id: UUID,
+    user_id: str = Depends(get_current_user),
+):
+    row = await _get_pool().fetchrow(
+        """
+        SELECT id, title, youtube_url, video_id, card_range,
+               video_summary, flashcards, created_at
+        FROM public.conversations
+        WHERE id = $1 AND user_id = $2
+        """,
+        conversation_id,
+        user_id,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return ConversationDetail(**dict(row))
+
+
+@app.delete("/api/v1/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(
+    conversation_id: UUID,
+    user_id: str = Depends(get_current_user),
+):
+    result = await _get_pool().execute(
+        "DELETE FROM public.conversations WHERE id = $1 AND user_id = $2",
+        conversation_id,
+        user_id,
+    )
+    if result == "DELETE 0":
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return Response(status_code=204)

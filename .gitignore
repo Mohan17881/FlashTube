@@ -1,0 +1,29 @@
+# Environment variables & secrets (CRITICAL)
+.env
+.env.*
+*.env
+!.env.example
+
+# Python / FastAPI
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Node / React / Vite
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Neon CLI local metadata
+.neon
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
