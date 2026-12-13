@@ -22,22 +22,24 @@ export default function BottomComposer({ active, generating, onCreate, onNew }) 
 
   if (active) {
     return (
-      <div className="flex flex-col gap-3 rounded-[8px] border border-[rgba(55,53,47,0.16)] bg-[#F7F6F3] p-4 pb-4 sm:flex-row sm:items-center sm:justify-between">
-        <p className="text-sm text-[#37352F]">One deck per conversation</p>
-        <button
-          type="button"
-          onClick={onNew}
-          className="flex items-center justify-center gap-2 rounded-[6px] bg-[#2383E2] px-4 py-2.5 text-[14px] font-medium text-white transition-colors hover:bg-[#0077D4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2383E2]"
-        >
-          <Icon><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></Icon>
-          New conversation
-        </button>
+      <div className="bottom-composer-safe-area pb-5 pt-2 px-3 sm:px-6">
+        <div className="flex flex-col gap-3 rounded-[8px] border border-[rgba(55,53,47,0.16)] bg-[#F7F6F3] p-4 pb-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm text-[#37352F]">One deck per conversation</p>
+          <button
+            type="button"
+            onClick={onNew}
+            className="flex items-center justify-center gap-2 rounded-[6px] bg-[#2383E2] px-4 py-2.5 text-[14px] font-medium text-white transition-colors hover:bg-[#0077D4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2383E2]"
+          >
+            <Icon><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></Icon>
+            New conversation
+          </button>
+        </div>
       </div>
     )
   }
 
   return (
-    <>
+    <div className="bottom-composer-safe-area pb-5 pt-2 px-3 sm:px-6">
       <div className="mb-3 flex flex-wrap justify-center">
         <div className="inline-flex rounded-[6px] border border-[rgba(55,53,47,0.16)] bg-[#F7F6F3] p-0.5">
           {CARD_RANGES.map((range) => (
@@ -85,7 +87,7 @@ export default function BottomComposer({ active, generating, onCreate, onNew }) 
           type="submit"
           disabled={!url.trim() || generating}
           aria-label="Generate flashcards"
-          className="flex h-9 w-10 shrink-0 items-center justify-center rounded-[6px] bg-[#2383E2] text-white transition-colors hover:bg-[#0077D4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2383E2] disabled:cursor-not-allowed disabled:opacity-50"
+          className="flex w-9 h-9 shrink-0 min-w-[36px] min-h-[36px] items-center justify-center rounded-[6px] bg-[#2383E2] text-white transition-colors hover:bg-[#0077D4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2383E2] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {generating ? (
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
@@ -94,6 +96,6 @@ export default function BottomComposer({ active, generating, onCreate, onNew }) 
           )}
         </button>
       </form>
-    </>
+    </div>
   )
 }

@@ -79,14 +79,14 @@ export default function App() {
     } catch { /* ignore malformed pending job */ }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user])
-  if (authLoading) return <div className="flex min-h-screen w-full items-center justify-center bg-white text-[#37352F]"><span className="h-5 w-5 animate-spin rounded-full border-2 border-[rgba(35,131,226,0.3)] border-t-[#2383E2]" /></div>
+  if (authLoading) return <div className="flex h-dvh w-full items-center justify-center bg-white text-[#37352F]"><span className="h-5 w-5 animate-spin rounded-full border-2 border-[rgba(35,131,226,0.3)] border-t-[#2383E2]" /></div>
   const activeDeck = deck.deck
   const { cards, currentCard, currentIndex } = deck
   const pct = Math.round(((currentIndex + 1) / Math.max(cards.length, 1)) * 100)
   return (
-    <div className="flex min-h-screen w-full overflow-x-hidden bg-white text-[#37352F]">
+    <div className="flex h-dvh w-full overflow-hidden bg-white text-[#37352F]">
       <Sidebar history={deck.historyList} activeId={deck.activeId} onOpen={handleOpen} onNew={handleNew} onDelete={deck.removeConversation} user={user} onSignOut={handleSignOut} onSignIn={handleGoogleSignIn} mobileOpen={mobileOpen} onCloseMobile={() => setMobileOpen(false)} />
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-[rgba(55,53,47,0.09)] bg-white/95 px-3 backdrop-blur sm:hidden">
           <button type="button" aria-label="Open history" onClick={() => setMobileOpen(true)} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] border border-[rgba(55,53,47,0.16)] bg-white text-[#37352F] transition-colors hover:bg-[rgba(55,53,47,0.06)]"><Icon><line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="18" x2="21" y2="18" /></Icon></button>
           <span className="flex min-w-0 items-center gap-2"><FlashTubeLogo className="h-7 w-7 shrink-0" /><span className="truncate text-base font-semibold tracking-tight text-[#37352F]">FlashTube</span></span>
@@ -101,8 +101,8 @@ export default function App() {
             </div>
           </div>
         </header>
-        <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col px-4 py-6 sm:px-8">
-          <main className="flex flex-1 flex-col justify-center py-6 sm:py-10">
+        <div className="mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col px-4 py-6 sm:px-8">
+          <main className="main-safe-center flex min-h-0 flex-1 flex-col justify-center overflow-y-auto py-6 sm:py-12">
             {deck.loadingDeck ? (
               <div className="w-full"><div className="h-72 animate-pulse rounded-[10px] border border-[rgba(55,53,47,0.09)] bg-[#F1F1EF] sm:h-80" /><p className="mt-4 text-center text-sm text-[#615D59] sm:text-base">Loading saved deck...</p></div>
             ) : deck.activeId === null ? (
@@ -137,7 +137,7 @@ export default function App() {
               <p className="text-center text-sm text-[#615D59] sm:text-base">Select a conversation from history to open its deck.</p>
             )}
           </main>
-          <div className="w-full pb-4 sm:pb-8">
+          <div className="w-full">
             <BottomComposer active={deck.activeId !== null} generating={deck.generating} onCreate={handleCreateFromComposer} onNew={handleNew} />
             {deck.error && <p className="mt-3 rounded-[8px] border border-[#E5A19E] bg-[#FFE2DD] px-4 py-3 text-center text-sm text-[#5D1715]">{deck.error}</p>}
           </div>

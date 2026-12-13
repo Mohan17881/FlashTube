@@ -10,10 +10,21 @@ body,
 #root {
   width: 100%;
   min-height: 100vh;
+  min-height: 100dvh;
+  height: 100vh;
+  height: 100dvh;
   margin: 0;
   padding: 0;
   background-color: #ffffff;
   color: #37352f;
+}
+
+.bottom-composer-safe-area {
+  padding-bottom: max(1.25rem, env(safe-area-inset-bottom));
+}
+
+.main-safe-center {
+  justify-content: safe center;
 }
 
 body {
