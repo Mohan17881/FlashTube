@@ -340,14 +340,23 @@ async def generate_flashcards_endpoint(
     # Fallback chain: Neon cache -> pasted transcript -> home worker.
     transcript_chunks = await _cache_get(video_id)
 
-    if transcript_chunks is None and payload.pasted_transcript:
-        cleaned = transcript_service.clean_pasted(payload.pasted_transcript)
-        if len(cleaned) < 5:
+    # Only a paste-panel submission carries pasted_transcript. Strip it and
+    # ignore the field entirely when it is empty or holds a URL instead of
+    # transcript text (e.g. the video URL was sent by mistake), so a plain
+    # URL submission falls through to the worker instead of failing with
+    # TRANSCRIPT_TOO_SHORT.
+    pasted = (payload.pasted_transcript or "").strip()
+    if pasted.lower().startswith(("http://", "https://")):
+        pasted = ""
+
+    if transcript_chunks is None and pasted:
+        cleaned = transcript_service.clean_pasted(pasted)
+        if len(" ".join(cleaned).split()) < 50:
             raise HTTPException(
                 status_code=422,
                 detail={
                     "code": "TRANSCRIPT_TOO_SHORT",
-                    "message": "That transcript looks too short. Paste the full transcript text (at least a few paragraphs).",
+                    "message": "That transcript looks too short. Paste the full transcript text (at least 50 words).",
                 },
             )
         transcript_chunks = cleaned

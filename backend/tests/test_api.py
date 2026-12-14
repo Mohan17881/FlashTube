@@ -10,8 +10,10 @@ import asyncio
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -122,6 +124,126 @@ def test_fetch_from_worker_blocked_on_network_error(monkeypatch):
     service = YouTubeTranscriptService()
     with pytest.raises(TranscriptBlocked):
         asyncio.run(service.fetch_from_worker(VIDEO_ID, ["en"]))
+
+
+class _FakePool:
+    """Cache always misses; conversation inserts return a canned row."""
+
+    def __init__(self):
+        self.puts = []
+
+    async def fetchrow(self, sql, *args):
+        if "transcript_cache" in sql:
+            return None
+        return {
+            "id": uuid4(),
+            "title": "Test deck",
+            "youtube_url": args[2],
+            "video_id": args[3],
+            "card_range": args[4],
+            "video_summary": "Summary.",
+            "flashcards": [
+                {"question": "Q?", "answer": "A.", "difficulty": "easy", "topic_tag": "X"}
+            ],
+            "created_at": datetime.now(timezone.utc),
+        }
+
+    async def fetchval(self, sql, *args):
+        return 0
+
+    async def execute(self, sql, *args):
+        self.puts.append(args)
+        return "INSERT 0 1"
+
+
+class _FakeAI:
+    def __init__(self):
+        self.calls = 0
+
+    async def generate_flashcards(self, chunks, card_range="1-10"):
+        self.calls += 1
+        return {
+            "video_summary": "Summary.",
+            "flashcards": [
+                {"question": "Q?", "answer": "A.", "difficulty": "easy", "topic_tag": "X"}
+            ],
+        }
+
+
+@pytest.fixture
+def fake_generate_backend(monkeypatch):
+    monkeypatch.delenv("WORKER_URL", raising=False)
+    pool = _FakePool()
+    ai = _FakeAI()
+    originals = (main.db_pool, main.ai_service, main.transcript_service)
+    main.db_pool = pool
+    main.ai_service = ai
+    main.transcript_service = YouTubeTranscriptService()
+
+    async def fake_user():
+        return "test-user"
+
+    main.app.dependency_overrides[main.get_current_user] = fake_user
+    yield pool, ai
+    main.db_pool, main.ai_service, main.transcript_service = originals
+    main.app.dependency_overrides.pop(main.get_current_user, None)
+
+
+def _generate_payload(**extra):
+    return {
+        "youtube_url": f"https://www.youtube.com/watch?v={VIDEO_ID}",
+        "card_range": "1-5",
+        **extra,
+    }
+
+
+def test_generate_plain_url_without_paste_is_blocked_not_too_short(fake_generate_backend):
+    _, ai = fake_generate_backend
+    response = client.post("/api/v1/flashcards/generate", json=_generate_payload())
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "TRANSCRIPT_BLOCKED"
+    assert ai.calls == 0
+
+
+def test_generate_ignores_url_sent_as_pasted_transcript(fake_generate_backend):
+    pool, ai = fake_generate_backend
+    url = f"https://www.youtube.com/watch?v={VIDEO_ID}"
+    response = client.post(
+        "/api/v1/flashcards/generate",
+        json=_generate_payload(pasted_transcript=f"  {url}  "),
+    )
+    # A URL in the paste field is ignored, so this falls through to the
+    # (unconfigured) worker instead of failing as TRANSCRIPT_TOO_SHORT.
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "TRANSCRIPT_BLOCKED"
+    assert ai.calls == 0
+    assert pool.puts == []
+
+
+def test_generate_pasted_single_paragraph_word_count(fake_generate_backend):
+    pool, ai = fake_generate_backend
+    pasted = " ".join(["word"] * 60)
+    response = client.post(
+        "/api/v1/flashcards/generate",
+        json=_generate_payload(pasted_transcript=pasted),
+    )
+    assert response.status_code == 201
+    assert ai.calls == 1
+    assert pool.puts[0][2] == "pasted"
+    assert pool.puts[0][1] == [pasted]
+
+
+def test_generate_pasted_too_few_words(fake_generate_backend):
+    _, ai = fake_generate_backend
+    pasted = "\n".join(f"line {i} here" for i in range(6))
+    response = client.post(
+        "/api/v1/flashcards/generate",
+        json=_generate_payload(pasted_transcript=pasted),
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "TRANSCRIPT_TOO_SHORT"
+    assert "50 words" in response.json()["detail"]["message"]
+    assert ai.calls == 0
 
 
 class FakeCompletions:
