@@ -1,27 +1,28 @@
+"""Transcript fetching via the home transcript worker.
+
+YouTube blocks cloud IPs (e.g. Railway), so this service no longer calls
+youtube-transcript-api directly. Instead it asks a small worker running on
+a non-cloud IP (see worker/) over HTTP. Neon cache lookup and pasted
+transcripts are handled in main.py around fetch_from_worker().
+"""
+
 import os
 import re
-import asyncio
 from typing import List
 from urllib.parse import urlparse
-from youtube_transcript_api import IpBlocked, RequestBlocked, YouTubeTranscriptApi
-from youtube_transcript_api._errors import TranscriptsDisabled, NoTranscriptFound, VideoUnavailable
 
-try:
-    from youtube_transcript_api.proxies import GenericProxyConfig
-except ImportError:  # Fallback for versions exporting it at the top level
-    from youtube_transcript_api import GenericProxyConfig  # type: ignore[attr-defined]
+import httpx
+
+
+class TranscriptBlocked(Exception):
+    """The worker could not provide a transcript (not configured, unreachable,
+    or YouTube blocked it). The caller should offer the paste fallback."""
+
+
+_TIMESTAMP_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?\b")
 
 
 class YouTubeTranscriptService:
-    def __init__(self):
-        proxy_url = os.getenv("TRANSCRIPT_PROXY_URL")
-        if proxy_url:
-            self.ytt_api = YouTubeTranscriptApi(
-                proxy_config=GenericProxyConfig(http_url=proxy_url, https_url=proxy_url)
-            )
-        else:
-            self.ytt_api = YouTubeTranscriptApi()
-
     @staticmethod
     def extract_video_id(url: str) -> str:
         """Extracts the 11-character YouTube video ID from standard, short, or embed URLs."""
@@ -34,36 +35,82 @@ class YouTubeTranscriptService:
             raise ValueError(f"Invalid YouTube URL: {url}")
         return match.group(1)
 
-    def _fetch_sync(self, video_id: str, languages: List[str]) -> List[str]:
-        """Synchronous helper that fetches and cleans transcript snippets."""
-        try:
-            fetched = self.ytt_api.fetch(video_id, languages=languages)
-        except TranscriptsDisabled:
-            raise RuntimeError("Subtitles are disabled for this video.")
-        except NoTranscriptFound:
-            raise RuntimeError(f"No transcript found in languages: {languages}")
-        except VideoUnavailable:
-            raise RuntimeError("This YouTube video is unavailable or private.")
-        except (RequestBlocked, IpBlocked) as exc:
-            raise RuntimeError("YouTube blocked transcript access from the cloud server IP. Configure TRANSCRIPT_PROXY_URL or try again.") from exc
-        except Exception as exc:
-            raise RuntimeError("YouTube blocked transcript access from the cloud server IP. Configure TRANSCRIPT_PROXY_URL or try again.") from exc
-
+    @staticmethod
+    def clean_lines(lines: List[str]) -> List[str]:
+        """Strip bracketed sound effects like [Music] and drop empty lines."""
         cleaned_lines = []
-        for snippet in fetched:
-            # Remove bracketed sound effects like [Music] or [Applause]
-            clean_text = re.sub(r"\[.*?\]", "", snippet.text).strip()
+        for line in lines or []:
+            clean_text = re.sub(r"\[.*?\]", "", line or "").strip()
             if clean_text:
                 cleaned_lines.append(clean_text)
-
         return cleaned_lines
 
-    async def get_transcript_chunks(
-        self, youtube_url: str, languages: List[str] = ["en", "en-US", "en-GB"]
+    @classmethod
+    def clean_pasted(cls, text: str) -> List[str]:
+        """Clean user-pasted transcript text: remove timestamp-only lines and
+        inline timestamps (0:05, 1:02:03), then apply clean_lines()."""
+        stripped = [
+            " ".join(_TIMESTAMP_RE.sub(" ", line).split())
+            for line in (text or "").splitlines()
+        ]
+        return cls.clean_lines(stripped)
+
+    async def fetch_from_worker(
+        self, video_id: str, languages: List[str]
     ) -> List[str]:
+        """GET {WORKER_URL}/transcript/{video_id} from the home worker.
+
+        Raises TranscriptBlocked when the worker is not configured, is
+        unreachable, returns an unexpected status, or returns no lines.
+        Raises RuntimeError with the worker's message on 404 (e.g.
+        subtitles disabled / no transcript / video unavailable).
         """
-        Async wrapper so blocking network calls don't freeze your FastAPI event loop.
-        Returns a list of cleaned transcript strings compatible with GeminiFlashcardService.
-        """
-        video_id = self.extract_video_id(youtube_url)
-        return await asyncio.to_thread(self._fetch_sync, video_id, languages)
+        worker_url = (os.getenv("WORKER_URL") or "").strip().rstrip("/")
+        if not worker_url:
+            raise TranscriptBlocked("WORKER_URL is not configured.")
+        worker_secret = os.getenv("WORKER_SECRET") or ""
+
+        try:
+            async with httpx.AsyncClient(timeout=25) as client:
+                response = await client.get(
+                    f"{worker_url}/transcript/{video_id}",
+                    params={"lang": languages},
+                    headers={"x-secret": worker_secret},
+                )
+        except httpx.HTTPError as exc:
+            raise TranscriptBlocked("Transcript worker is unreachable.") from exc
+
+        if response.status_code == 404:
+            raise RuntimeError(self._detail_message(response))
+
+        if response.status_code != 200:
+            raise TranscriptBlocked(
+                f"Transcript worker returned status {response.status_code}."
+            )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise TranscriptBlocked("Transcript worker returned invalid data.") from exc
+
+        raw_lines = payload.get("lines") if isinstance(payload, dict) else None
+        cleaned = self.clean_lines(raw_lines or [])
+        if not cleaned:
+            raise TranscriptBlocked("Transcript worker returned no transcript lines.")
+        return cleaned
+
+    @staticmethod
+    def _detail_message(response: httpx.Response) -> str:
+        """Extract a user-facing message from a worker error response."""
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        if isinstance(detail, dict):
+            message = detail.get("message")
+            if isinstance(message, str) and message.strip():
+                return message
+        if isinstance(detail, str) and detail.strip():
+            return detail
+        return "No transcript is available for this video."

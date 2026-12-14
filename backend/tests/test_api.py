@@ -29,7 +29,7 @@ os.environ.setdefault(
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from services.ai_service import FlashcardAIService  # noqa: E402
-from services.transcript_service import YouTubeTranscriptService  # noqa: E402
+from services.transcript_service import TranscriptBlocked, YouTubeTranscriptService  # noqa: E402
 
 client = TestClient(main.app, raise_server_exceptions=False)
 VIDEO_ID = "dQw4w9WgXcQ"
@@ -86,6 +86,42 @@ def test_extract_video_id_invalid(url):
     service = YouTubeTranscriptService()
     with pytest.raises(ValueError):
         service.extract_video_id(url)
+
+
+def test_clean_lines_strips_brackets_and_empties():
+    assert YouTubeTranscriptService.clean_lines(
+        ["[Music] hello ", "", "  world [Applause]", "   "]
+    ) == ["hello", "world"]
+
+
+def test_clean_pasted_removes_timestamps():
+    pasted = (
+        "0:05\n"
+        "0:05 Hello there\n"
+        "General Kenobi watches 1:02:03 the high ground\n"
+        "[Music]\n"
+        "plain line\n"
+    )
+    assert YouTubeTranscriptService.clean_pasted(pasted) == [
+        "Hello there",
+        "General Kenobi watches the high ground",
+        "plain line",
+    ]
+
+
+def test_fetch_from_worker_blocked_when_url_unset(monkeypatch):
+    monkeypatch.delenv("WORKER_URL", raising=False)
+    service = YouTubeTranscriptService()
+    with pytest.raises(TranscriptBlocked):
+        asyncio.run(service.fetch_from_worker(VIDEO_ID, ["en"]))
+
+
+def test_fetch_from_worker_blocked_on_network_error(monkeypatch):
+    monkeypatch.setenv("WORKER_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("WORKER_SECRET", "test-secret")
+    service = YouTubeTranscriptService()
+    with pytest.raises(TranscriptBlocked):
+        asyncio.run(service.fetch_from_worker(VIDEO_ID, ["en"]))
 
 
 class FakeCompletions:
