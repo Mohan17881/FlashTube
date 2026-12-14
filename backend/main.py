@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -17,9 +18,10 @@ from pydantic import BaseModel, Field, HttpUrl
 from jwt import PyJWKClient
 
 from services.ai_service import FlashcardAIService
-from services.transcript_service import YouTubeTranscriptService
+from services.transcript_service import TranscriptBlocked, YouTubeTranscriptService
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 NEON_AUTH_BASE_URL = os.getenv("NEON_AUTH_BASE_URL")
@@ -94,6 +96,10 @@ app = FastAPI(
 # 2. Enable CORS so your React/Vite/Next.js frontend can make requests.
 # Set ALLOWED_ORIGINS (comma-separated) in backend/.env for production,
 # e.g. ALLOWED_ORIGINS=https://your-app.vercel.app,http://localhost:5173
+# In production only the exact origins in ALLOWED_ORIGINS are allowed.
+# Outside production (ENV != "production") any *.netlify.app subdomain is
+# also allowed, which keeps preview deploys working locally.
+ENV = (os.getenv("ENV") or "development").strip().lower()
 ALLOWED_ORIGINS = [
     cleaned
     for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
@@ -102,11 +108,21 @@ ALLOWED_ORIGINS = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"^https://.*\.netlify\.app$",
+    allow_origin_regex=None if ENV == "production" else r"^https://.*\.netlify\.app$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+DAILY_GENERATION_LIMIT = _int_env("DAILY_GENERATION_LIMIT", 20)
 
 
 # 3. Request & Response Schemas
@@ -114,6 +130,7 @@ class GenerateRequest(BaseModel):
     youtube_url: HttpUrl = Field(..., examples=["https://youtube.com"])
     card_range: Literal["1-5", "1-10"] = "1-10"
     languages: List[str] = Field(default=["en", "en-US", "en-GB"])
+    pasted_transcript: str | None = Field(default=None, max_length=200_000)
 
 
 class FlashcardOut(BaseModel):
@@ -223,6 +240,79 @@ def _build_title(video_summary: str, youtube_url: str) -> str:
     return f"Study deck for {youtube_url[:120]}"
 
 
+async def _cache_get(video_id: str) -> List[str] | None:
+    """Return cached transcript lines for a video, or None on a cache miss.
+
+    The pool has a jsonb codec registered, so `lines` comes back as a
+    Python list. Cache failures (e.g. migration 002 not yet applied) are
+    logged and treated as a miss so generation can still fall through to
+    the worker / pasted transcript.
+    """
+    try:
+        row = await _get_pool().fetchrow(
+            "SELECT lines FROM public.transcript_cache WHERE video_id = $1",
+            video_id,
+        )
+    except Exception:
+        logger.exception("Transcript cache lookup failed for video %s", video_id)
+        return None
+    if row is None:
+        return None
+    lines = row["lines"]
+    if not lines:
+        return None
+    return list(lines)
+
+
+async def _cache_put(video_id: str, lines: List[str], source: str) -> None:
+    """Cache transcript lines, ignoring duplicates. Pass the Python list
+    directly: the pool's jsonb codec encodes it (do not json.dumps)."""
+    if not lines:
+        return
+    try:
+        await _get_pool().execute(
+            """
+            INSERT INTO public.transcript_cache (video_id, lines, source)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (video_id) DO NOTHING
+            """,
+            video_id,
+            lines,
+            source,
+        )
+    except Exception:
+        logger.exception("Failed to cache transcript for video %s", video_id)
+
+
+async def _check_daily_limit(user_id: str) -> None:
+    """Raise 429 when the user already generated DAILY_GENERATION_LIMIT
+    decks in the last 24 hours."""
+    try:
+        recent_count = await _get_pool().fetchval(
+            """
+            SELECT count(*) FROM public.conversations
+            WHERE user_id = $1 AND created_at >= now() - interval '24 hours'
+            """,
+            user_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to check daily generation limit for user %s", user_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Could not verify your generation limit. Please try again.",
+        ) from exc
+    if recent_count is not None and int(recent_count) >= DAILY_GENERATION_LIMIT:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "RATE_LIMITED",
+                "message": "Daily generation limit reached. Please try again tomorrow.",
+            },
+        )
+
+
 # 5. API Routes
 @app.get("/health")
 async def health_check():
@@ -245,15 +335,52 @@ async def generate_flashcards_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    try:
-        transcript_chunks = await transcript_service.get_transcript_chunks(
-            youtube_url=url_str,
-            languages=payload.languages,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await _check_daily_limit(user_id)
+
+    # Fallback chain: Neon cache -> pasted transcript -> home worker.
+    transcript_chunks = await _cache_get(video_id)
+
+    if transcript_chunks is None and payload.pasted_transcript:
+        cleaned = transcript_service.clean_pasted(payload.pasted_transcript)
+        if len(cleaned) < 5:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "TRANSCRIPT_TOO_SHORT",
+                    "message": "That transcript looks too short. Paste the full transcript text (at least a few paragraphs).",
+                },
+            )
+        transcript_chunks = cleaned
+        await _cache_put(video_id, cleaned, "pasted")
+
+    if transcript_chunks is None:
+        try:
+            transcript_chunks = await transcript_service.fetch_from_worker(
+                video_id, payload.languages
+            )
+        except TranscriptBlocked as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "TRANSCRIPT_BLOCKED",
+                    "message": "Couldn't fetch captions automatically. Paste the transcript instead.",
+                },
+            ) from exc
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "TRANSCRIPT_UNAVAILABLE",
+                    "message": str(exc),
+                },
+            ) from exc
+        except Exception as exc:
+            logger.exception("Unexpected transcript worker failure for video %s", video_id)
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to fetch the transcript. Please try again.",
+            ) from exc
+        await _cache_put(video_id, transcript_chunks, "worker")
 
     try:
         deck = await ai_service.generate_flashcards(
@@ -262,8 +389,9 @@ async def generate_flashcards_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        logger.exception("Failed to generate flashcards for video %s", video_id)
         raise HTTPException(
-            status_code=500, detail=f"Failed to generate flashcards: {exc}"
+            status_code=500, detail="Failed to generate flashcards. Please try again."
         ) from exc
 
     title = _build_title(deck["video_summary"], url_str)
@@ -291,8 +419,9 @@ async def generate_flashcards_endpoint(
             detail="Authenticated user is not available in Neon Auth.",
         ) from exc
     except Exception as exc:
+        logger.exception("Failed to save conversation for user %s", user_id)
         raise HTTPException(
-            status_code=500, detail=f"Failed to save conversation: {exc}"
+            status_code=500, detail="Failed to save conversation. Please try again."
         ) from exc
 
     return ConversationDetail(**dict(row))
@@ -314,8 +443,9 @@ async def flashcard_followup(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        logger.exception("Failed to generate follow-up for user %s", _user_id)
         raise HTTPException(
-            status_code=500, detail=f"Failed to generate follow-up: {exc}"
+            status_code=500, detail="Failed to generate follow-up. Please try again."
         ) from exc
 
     if isinstance(result, dict):
