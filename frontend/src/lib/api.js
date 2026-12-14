@@ -39,9 +39,45 @@ async function authFetch(path, { onAuthExpired, ...options } = {}) {
   return response
 }
 
+export class ApiError extends Error {
+  constructor(message, code, status) {
+    super(message)
+    this.name = 'ApiError'
+    this.code = code || null
+    this.status = status
+  }
+}
+
+// `detail` may be a plain string, a structured { code, message } object,
+// or a FastAPI validation array. Normalize all of them to { message, code }.
+function normalizeErrorDetail(detail, fallback) {
+  if (typeof detail === 'string' && detail.trim()) {
+    return { message: detail, code: null }
+  }
+  if (Array.isArray(detail) && detail.length) {
+    const message = detail.map((item) => item?.msg).filter(Boolean).join(' ')
+    if (message) return { message, code: null }
+  }
+  if (detail && typeof detail === 'object') {
+    if (typeof detail.message === 'string' && detail.message.trim()) {
+      return {
+        message: detail.message,
+        code: typeof detail.code === 'string' ? detail.code : null,
+      }
+    }
+    if (typeof detail.detail === 'string' && detail.detail.trim()) {
+      return { message: detail.detail, code: null }
+    }
+  }
+  return { message: fallback, code: null }
+}
+
 async function parseJson(response, fallback) {
   const data = await response.json().catch(() => null)
-  if (!response.ok) throw new Error(data?.detail ?? fallback)
+  if (!response.ok) {
+    const { message, code } = normalizeErrorDetail(data?.detail, fallback)
+    throw new ApiError(message, code, response.status)
+  }
   return data
 }
 
@@ -71,10 +107,14 @@ export async function deleteConversationById(id, options = {}) {
   return true
 }
 
-export async function generateFlashcardDeck(youtubeUrl, cardRange, options = {}) {
+export async function generateFlashcardDeck(youtubeUrl, cardRange, options = {}, pastedTranscript = null) {
   const response = await authFetch('/api/v1/flashcards/generate', {
     ...options,
-    ...jsonPost({ youtube_url: youtubeUrl, card_range: cardRange }),
+    ...jsonPost({
+      youtube_url: youtubeUrl,
+      card_range: cardRange,
+      ...(pastedTranscript ? { pasted_transcript: pastedTranscript } : {}),
+    }),
   })
   const data = await parseJson(
     response,

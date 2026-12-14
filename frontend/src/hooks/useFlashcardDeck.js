@@ -11,6 +11,7 @@ export function useFlashcardDeck({ user, onSessionExpired }) {
   const [loadingDeck, setLoadingDeck] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [error, setError] = useState('')
+  const [transcriptError, setTranscriptError] = useState(null)
   const [followUpCache, setFollowUpCache] = useState({})
   const [followUpLoading, setFollowUpLoading] = useState({})
   const deckCache = useRef({})
@@ -25,7 +26,7 @@ export function useFlashcardDeck({ user, onSessionExpired }) {
     deckCache.current = {}
     requestRef.current += 1
     setHistoryList([]); setActiveId(null); setDeck(null); setCurrentIndex(0); setIsFlipped(false)
-    setLoadingDeck(false); setGenerating(false); setError(''); setFollowUpCache({}); setFollowUpLoading({})
+    setLoadingDeck(false); setGenerating(false); setError(''); setTranscriptError(null); setFollowUpCache({}); setFollowUpLoading({})
   }
   function handleAuthExpired() { resetAll(); onSessionExpired?.() }
   function persistHistory(userId, items) {
@@ -85,7 +86,7 @@ export function useFlashcardDeck({ user, onSessionExpired }) {
   }
   function startNewConversation() {
     requestRef.current += 1
-    setActiveId(null); setDeck(null); setCurrentIndex(0); setIsFlipped(false); setError(''); setLoadingDeck(false)
+    setActiveId(null); setDeck(null); setCurrentIndex(0); setIsFlipped(false); setError(''); setTranscriptError(null); setLoadingDeck(false)
   }
   async function removeConversation(id) {
     try { await deleteConversationById(id, apiOpts) }
@@ -99,13 +100,14 @@ export function useFlashcardDeck({ user, onSessionExpired }) {
     })
     if (activeId === id) startNewConversation()
   }
-  async function createDeck(url, cardRange) {
+  async function createDeck(url, cardRange, pastedTranscript = null) {
     const youtubeUrl = url.trim()
     if (!youtubeUrl || generating) return
     if (!isValidYouTubeUrl(youtubeUrl)) { setError(INVALID_YOUTUBE_URL_MESSAGE); return }
     setGenerating(true); setError('')
     try {
-      const data = await generateFlashcardDeck(youtubeUrl, cardRange, apiOpts)
+      const data = await generateFlashcardDeck(youtubeUrl, cardRange, apiOpts, pastedTranscript)
+      setTranscriptError(null)
       deckCache.current[data.id] = data
       setActiveId(data.id); setDeck(data); setCurrentIndex(0); setIsFlipped(false)
       if (user) setHistoryList((prev) => {
@@ -114,7 +116,20 @@ export function useFlashcardDeck({ user, onSessionExpired }) {
         persistHistory(user.id, next)
         return next
       })
-    } catch (err) { setError(err.message || 'Something went wrong. Please try again.') }
+    } catch (err) {
+      const message = err.message || 'Something went wrong. Please try again.'
+      const code = err.code || null
+      if (
+        code === 'TRANSCRIPT_BLOCKED' ||
+        code === 'TRANSCRIPT_UNAVAILABLE' ||
+        code === 'TRANSCRIPT_TOO_SHORT'
+      ) {
+        // Shown inside the paste panel in BottomComposer, not the generic banner.
+        setTranscriptError({ code, message }); setError('')
+      } else {
+        setTranscriptError(null); setError(message)
+      }
+    }
     finally { setGenerating(false) }
   }
   async function sendFollowUp(userPrompt) {
@@ -133,7 +148,7 @@ export function useFlashcardDeck({ user, onSessionExpired }) {
   }
   return {
     historyList, activeId, deck, cards, currentCard, currentIndex, isFlipped, loadingDeck,
-    generating, error, followUps, followUpBusy, followUpKey, selectConversation,
+    generating, error, transcriptError, followUps, followUpBusy, followUpKey, selectConversation,
     startNewConversation, removeConversation, createDeck, nextCard, prevCard, flipCard,
     sendFollowUp, resetAll, setError,
   }
