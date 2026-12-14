@@ -108,12 +108,18 @@ export async function deleteConversationById(id, options = {}) {
 }
 
 export async function generateFlashcardDeck(youtubeUrl, cardRange, options = {}, pastedTranscript = null) {
+  // Only a paste-panel submission passes pastedTranscript. The first
+  // request for a plain URL must send only youtube_url and card_range:
+  // trim the paste and never send empty or URL-shaped values as a
+  // transcript (the backend applies the same ignore rule).
+  const pasted = typeof pastedTranscript === 'string' ? pastedTranscript.trim() : ''
+  const includePasted = Boolean(pasted) && !/^https?:\/\//i.test(pasted)
   const response = await authFetch('/api/v1/flashcards/generate', {
     ...options,
     ...jsonPost({
       youtube_url: youtubeUrl,
       card_range: cardRange,
-      ...(pastedTranscript ? { pasted_transcript: pastedTranscript } : {}),
+      ...(includePasted ? { pasted_transcript: pasted } : {}),
     }),
   })
   const data = await parseJson(
