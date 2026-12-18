@@ -10,6 +10,7 @@ Uses response_format=json_object + json.loads (no strict schema parsing),
 so free models without structured-output support still work.
 """
 
+import asyncio
 import json
 import os
 from typing import List, Literal
@@ -25,6 +26,16 @@ GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
 GROQ_DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
 FALLBACK_CHAR_LIMIT = 24000
+# Fallback (Groq free tier) rejects prompts over its tokens-per-minute
+# budget (observed: HTTP 413, limit 8000 TPM, a 24000-char prompt requested
+# 11176 tokens). Retry fallbacks with progressively smaller token budgets
+# instead of one fixed char limit; chars are estimated at 3 per token and
+# the smaller retry absorbs estimator error (dense text runs ~2 chars/token).
+FALLBACK_TOKEN_BUDGETS = (6000, 3000)
+CHARS_PER_TOKEN_ESTIMATE = 3
+# Backoff between primary retries on transient failures (e.g. Gemini 503
+# "high demand", which is usually temporary).
+RETRY_BACKOFF_SECONDS = (1.0, 2.0)
 
 
 class Flashcard(BaseModel):
@@ -95,31 +106,101 @@ class FlashcardAIService:
             truncated[idx]["content"] = content[:limit]
         return truncated
 
+    @staticmethod
+    def _error_status(exc: Exception) -> int | None:
+        """HTTP status from an SDK exception attribute, else best-effort parse."""
+        code = getattr(exc, "status_code", None)
+        if isinstance(code, int):
+            return code
+        response = getattr(exc, "response", None)
+        code = getattr(response, "status_code", None)
+        if isinstance(code, int):
+            return code
+        text = str(exc)
+        for candidate in (413, 429, 500, 502, 503, 504):
+            if str(candidate) in text:
+                return candidate
+        return None
+
+    @classmethod
+    def _is_transient(cls, exc: Exception) -> bool:
+        if cls._error_status(exc) in (429, 500, 502, 503, 504):
+            return True
+        text = str(exc).lower()
+        return "timed out" in text or "timeout" in text or "high demand" in text
+
+    @classmethod
+    def _is_too_large(cls, exc: Exception) -> bool:
+        if cls._error_status(exc) in (413, 429):
+            return True
+        text = str(exc).lower()
+        return (
+            "413" in text
+            or "tokens per minute" in text
+            or "rate_limit_exceeded" in text
+            or "request too large" in text
+        )
+
     async def _ask_json(self, messages, temperature):
-        """Try Gemini first; on any failure fall back to Groq (truncated input)."""
+        """Try Gemini first; on failure fall back to Groq (truncated input).
+
+        Primary: full prompt, with bounded backoff retries on transient
+        errors (e.g. Gemini 503 high demand). Fallback: progressively
+        smaller token budgets, retrying smaller when the provider rejects
+        the request as too large (e.g. Groq HTTP 413 TPM limit), so a long
+        transcript still produces a deck instead of failing outright.
+        """
         errors = []
         for idx, (name, client, model) in enumerate(self._providers):
-            use_messages = messages if idx == 0 else self._truncate_messages(messages)
-            try:
-                completion = await client.chat.completions.create(
-                    model=model,
-                    messages=use_messages,
-                    response_format={"type": "json_object"},
-                    temperature=temperature,
+            if idx == 0:
+                budgets: list[int | None] = [None]
+            else:
+                budgets = [
+                    tokens * CHARS_PER_TOKEN_ESTIMATE
+                    for tokens in FALLBACK_TOKEN_BUDGETS
+                ]
+            for budget_idx, char_limit in enumerate(budgets):
+                use_messages = (
+                    messages
+                    if char_limit is None
+                    else self._truncate_messages(messages, char_limit)
                 )
-                content = completion.choices[0].message.content
-                if not content:
-                    raise RuntimeError(f"{name} returned an empty response")
-                return json.loads(content)
-            except Exception as exc:
-                errors.append(f"{name}: {exc!r}")
-                if idx + 1 < len(self._providers):
-                    next_name = self._providers[idx + 1][0]
-                    print(
-                        f"[ai] {name} failed ({exc!r}); falling back to {next_name}...",
-                        flush=True,
-                    )
-                continue
+                transient_retries = 0
+                while True:
+                    try:
+                        completion = await client.chat.completions.create(
+                            model=model,
+                            messages=use_messages,
+                            response_format={"type": "json_object"},
+                            temperature=temperature,
+                        )
+                        content = completion.choices[0].message.content
+                        if not content:
+                            raise RuntimeError(f"{name} returned an empty response")
+                        return json.loads(content)
+                    except Exception as exc:
+                        errors.append(f"{name}: {exc!r}")
+                        is_last_budget = budget_idx == len(budgets) - 1
+                        if not is_last_budget and self._is_too_large(exc):
+                            break  # retry this provider with a smaller budget
+                        if (
+                            idx == 0
+                            and transient_retries < len(RETRY_BACKOFF_SECONDS)
+                            and self._is_transient(exc)
+                        ):
+                            await asyncio.sleep(
+                                RETRY_BACKOFF_SECONDS[transient_retries]
+                            )
+                            transient_retries += 1
+                            continue
+                        break
+            if idx + 1 < len(self._providers):
+                next_name = self._providers[idx + 1][0]
+                print(
+                    f"[ai] {name} failed ({errors[-1] if errors else 'unknown'}); "
+                    f"falling back to {next_name}...",
+                    flush=True,
+                )
         raise RuntimeError("All AI providers failed: " + " | ".join(errors))
 
     @staticmethod

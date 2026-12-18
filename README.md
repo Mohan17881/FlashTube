@@ -30,7 +30,7 @@ Frontend
 Backend
 	Python 3.13, FastAPI, Uvicorn, Pydantic
 AI & Transcripts
-	OpenAI SDK (AsyncOpenAI), Google Gemini, Groq, youtube-transcript-api
+	OpenAI SDK (AsyncOpenAI), Google Gemini, Groq, Monid YouTube Transcript API
 Database & Auth
 	Neon Serverless PostgreSQL (asyncpg + JSONB), Neon Auth (Google OAuth)
 Hosting
@@ -38,14 +38,15 @@ Hosting
 
 Transcript Fallback Flow
 
-YouTube blocks captions fetched from cloud IPs, so the Railway backend never calls `youtube-transcript-api` directly. Generating a deck resolves the transcript in this order:
+The backend fetches transcripts from Monid's free YouTube Transcript API (`POST https://api.monid.ai/v1/run`, provider `sft`, endpoint `/free/youtube/transcript`, `maxCost: 0`), which works from cloud IPs where YouTube blocks direct caption fetches. Generating a deck proceeds in this order:
 
-1. **Neon cache** (`public.transcript_cache`, keyed by `video_id`): a hit returns instantly with no network call. Setup: run `backend/migrations/002_transcript_cache.sql` once in the Neon SQL editor (it is not auto-run).
-2. **Pasted transcript**: if the user pasted one, it is cleaned (timestamps and bracketed text removed), required to have at least 5 lines, then cached with `source = "pasted"`.
-3. **Home transcript worker**: the backend `GET`s `{WORKER_URL}/transcript/{video_id}` with the `x-secret: WORKER_SECRET` header. The worker (`worker/worker.py`) runs on a non-cloud home IP, fetches captions, and the backend caches the result with `source = "worker"`.
-4. **Paste panel**: if the worker is unset, unreachable, or blocked, the API returns a structured `422 TRANSCRIPT_BLOCKED` (or `TRANSCRIPT_UNAVAILABLE` when subtitles are disabled, missing, or the video is private) and the UI shows paste instructions under the URL input. Submitting calls the same generate endpoint with `pasted_transcript`.
+1. **Validate + rate limit**: the YouTube URL is validated, then an atomic per-user check records the attempt (5 accepted attempts per rolling 30 minutes per authenticated user; the sixth gets `429` with `retry_after_seconds`). This happens before any cache lookup, and cache hits still consume an attempt. See `backend/migrations/003_generation_attempts.sql` (also created idempotently at backend startup).
+2. **Pasted transcript (API only)**: if a client explicitly supplies `pasted_transcript`, it is cleaned (timestamps and bracketed text removed) and required to have at least 50 words. The UI never sends this field, and pasted values bypass the cache.
+3. **Global transcript cache**: `public.transcript_cache` (keyed by `video_id`, 7-day TTL; see `backend/migrations/004_transcript_cache.sql`, applied in production and also created idempotently at startup) is shared across users. A hit reuses the stored transcript/segments without calling Monid; a miss fetches from Monid under a per-video advisory lock (concurrent misses make one Monid call; no DB transaction is held open during the Monid request) and saves only successful non-empty transcripts. Expired rows refresh on next use; failures are never cached.
+4. **Monid API**: the backend `POST`s the canonical `https://www.youtube.com/watch?v={video_id}` URL as `input.body.video` with `Authorization: Bearer {MONID_API_KEY}`, validates `status == "COMPLETED"`, and reads `output.text` plus the timestamped `output.segments` and `output.language`.
+5. **Automatic only — no manual paste step**: failures return structured friendly errors (`422 TRANSCRIPT_UNAVAILABLE`, `503 TRANSCRIPT_TIMEOUT`, `503 AI_GENERATION_FAILED`) with no provider details; the UI shows the mapped message in a calm banner under the URL input. AI generation always runs fresh per accepted request — only transcripts are cached, never generated decks.
 
-Every successful transcript (worker or pasted) is cached, so repeat generations for the same video are instant. The home machine must stay online for step 3; steps 1, 2, and 4 keep working while it is off. See `worker/README.md` for running and tunnelling the worker.
+The standalone home worker in `worker/` (which uses `youtube-transcript-api` on a non-cloud IP) is retained for reference but is no longer called by the backend.
 
 Railway Environment Variables
 
@@ -55,9 +56,8 @@ Set these on the Railway backend service (see `backend/.env.example` for the ful
 - `GEMINI_API_KEY` and/or `GROQ_API_KEY`: AI providers.
 - `ALLOWED_ORIGINS`: the exact production frontend origin, e.g. `https://flashtube-u.netlify.app`.
 - `ENV=production`: restricts CORS to the exact `ALLOWED_ORIGINS` list (non-production also allows any `*.netlify.app` origin for previews).
-- `WORKER_URL`: public tunnel URL of the home worker, no trailing path.
-- `WORKER_SECRET`: must match the secret configured on the worker.
-- `DAILY_GENERATION_LIMIT`: max decks per user per 24 hours (default `20`; over-limit requests return `429`).
+- `MONID_API_KEY`: Monid API key used as a bearer token for the free transcript endpoint (sent with `maxCost: 0`, so no paid execution is used). Without it, generation returns `422 TRANSCRIPT_UNAVAILABLE`.
+- Generation rate limit is fixed in code for V1: 5 accepted attempts per authenticated user per rolling 30 minutes (`429` + `retry_after_seconds` beyond that).
 
-The backend no longer installs `youtube-transcript-api`; that dependency lives only in `worker/requirements.txt` on the home machine.
+The backend calls Monid over HTTPS with `httpx` (already in `backend/requirements.txt`); it does not install `youtube-transcript-api`, which lives only in `worker/requirements.txt` on the home machine.
 

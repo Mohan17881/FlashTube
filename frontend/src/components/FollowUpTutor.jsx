@@ -133,7 +133,7 @@ export default function FollowUpTutor({ open, onToggle, entries, busy, onSend })
                       <ReplyBlocks reply={entry.reply} />
                     </div>
                   ) : entry.error ? (
-                    <p className="rounded-[8px] border border-[#E5A19E] bg-[#FFE2DD] p-3 text-sm text-[#5D1715]">{entry.error}</p>
+                    <p className="rounded-[8px] border border-[rgba(55,53,47,0.16)] bg-[#F7F6F3] p-3 text-sm text-[#37352F]">{entry.error}</p>
                   ) : (
                     <div className="animate-pulse space-y-2 rounded-[8px] border border-[rgba(55,53,47,0.09)] bg-white p-4">
                       <div className="h-3 w-3/4 rounded-[4px] bg-[rgba(55,53,47,0.08)]" />

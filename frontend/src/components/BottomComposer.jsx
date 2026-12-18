@@ -7,6 +7,7 @@ import {
 const CARD_RANGES = ['1-5', '1-10']
 const CARD_RANGE_LABELS = { '1-5': '1-5 cards', '1-10': '1-10 cards' }
 
+
 function Icon({ children }) {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.75" fill="none" aria-hidden="true" className="shrink-0">
@@ -15,54 +16,31 @@ function Icon({ children }) {
   )
 }
 
-export default function BottomComposer({ active, generating, transcriptError, onCreate, onNew }) {
+// URL-only composer: the backend fetches the transcript automatically via
+// Monid, so there is no manual paste step. The generate API returns one
+// final JSON response (no streaming stage events), so the loading copy is
+// deliberately general rather than claiming stages that have not happened.
+// Transcript failures surface through the generic error banner in App.
+export default function BottomComposer({ active, generating, onCreate, onNew }) {
   const [url, setUrl] = useState('')
   const [cardRange, setCardRange] = useState('1-10')
   const [showUrlError, setShowUrlError] = useState(false)
-  const [submittedUrl, setSubmittedUrl] = useState('')
-  const [pasteOpen, setPasteOpen] = useState(false)
-  const [pasteText, setPasteText] = useState('')
-  const [pasteLocalError, setPasteLocalError] = useState('')
 
   // Adjust state during render when props change (React-recommended
-  // alternative to effects for prop-driven state): open the paste panel
-  // on a blocked/unavailable transcript, and reset it when returning
-  // from an active deck to a new conversation.
-  const [prevTranscriptError, setPrevTranscriptError] = useState(null)
-  if (transcriptError !== prevTranscriptError) {
-    setPrevTranscriptError(transcriptError)
-    if (transcriptError?.code === 'TRANSCRIPT_BLOCKED' || transcriptError?.code === 'TRANSCRIPT_UNAVAILABLE') {
-      setPasteOpen(true)
-    }
-  }
+  // alternative to effects for prop-driven state): returning from an
+  // active conversation to a new one ("New Conversation") resets this
+  // composer's own input state — the actual source of the URL value —
+  // so the previous conversation's URL/range/error never carry over.
+  // Switching between decks (active stays true) leaves state untouched,
+  // and a failed generation (active stays false) keeps the URL for retry.
   const [prevActive, setPrevActive] = useState(active)
   if (active !== prevActive) {
     setPrevActive(active)
     if (!active) {
-      setPasteOpen(false)
-      setPasteText('')
-      setPasteLocalError('')
-      setSubmittedUrl('')
+      setUrl('')
+      setCardRange('1-10')
+      setShowUrlError(false)
     }
-  }
-
-  const pasteErrorMessage =
-    pasteLocalError ||
-    (pasteOpen && transcriptError?.message ? transcriptError.message : '')
-
-  function handlePasteSubmit(event) {
-    event.preventDefault()
-    if (generating) return
-    if (!pasteText.trim()) {
-      setPasteLocalError('Paste the transcript text first.')
-      return
-    }
-    if (pasteText.length > 200000) {
-      setPasteLocalError('That transcript is too long. Please shorten it and try again.')
-      return
-    }
-    setPasteLocalError('')
-    onCreate(submittedUrl || url.trim(), cardRange, pasteText)
   }
 
   if (active) {
@@ -100,7 +78,7 @@ export default function BottomComposer({ active, generating, transcriptError, on
         </div>
       </div>
       {showUrlError && (
-        <p className="mb-3 rounded-[8px] border border-[#E5A19E] bg-[#FFE2DD] px-4 py-3 text-sm text-[#5D1715]">
+        <p className="mb-3 rounded-[8px] border border-[rgba(55,53,47,0.16)] bg-[#F7F6F3] px-4 py-3 text-sm text-[#37352F]">
           {INVALID_YOUTUBE_URL_MESSAGE}
         </p>
       )}
@@ -112,11 +90,8 @@ export default function BottomComposer({ active, generating, transcriptError, on
             setShowUrlError(true)
             return
           }
-          const value = url
-          setSubmittedUrl(value)
           setShowUrlError(false)
-          setPasteLocalError('')
-          onCreate(value, cardRange)
+          onCreate(url.trim(), cardRange)
         }}
         className="flex h-12 items-center gap-2 rounded-[6px] border border-[rgba(55,53,47,0.16)] bg-white px-3 transition-colors focus-within:border-[#2383E2] focus-within:outline-2 focus-within:outline-[#2383E2]/30"
       >
@@ -142,49 +117,10 @@ export default function BottomComposer({ active, generating, transcriptError, on
           )}
         </button>
       </form>
-      {pasteOpen && (
-        <form
-          onSubmit={handlePasteSubmit}
-          className="mt-3 rounded-[8px] border border-[rgba(55,53,47,0.16)] bg-[#F7F6F3] p-4"
-        >
-          <p className="text-sm leading-relaxed text-[#37352F]">
-            On YouTube, open the video, click &quot;...more&quot;, then &quot;Show transcript&quot;, copy the text and paste it here.
-          </p>
-          {pasteErrorMessage && (
-            <p role="alert" className="mt-3 rounded-[8px] border border-[#E5A19E] bg-[#FFE2DD] px-4 py-3 text-sm text-[#5D1715]">
-              {pasteErrorMessage}
-            </p>
-          )}
-          <label htmlFor="pasted-transcript" className="mt-3 block text-sm font-medium text-[#37352F]">
-            Transcript
-          </label>
-          <textarea
-            id="pasted-transcript"
-            value={pasteText}
-            onChange={(e) => { setPasteText(e.target.value); setPasteLocalError('') }}
-            maxLength={200000}
-            rows={6}
-            disabled={generating}
-            placeholder="Paste the transcript text here..."
-            className="mt-2 w-full resize-y rounded-[6px] border border-[rgba(55,53,47,0.16)] bg-white px-3 py-2 text-sm text-[#37352F] placeholder:text-[#A39E98] focus:border-[#2383E2] focus:outline-2 focus:outline-[#2383E2]/30 disabled:cursor-not-allowed disabled:opacity-60"
-          />
-          <div className="mt-3 flex justify-end">
-            <button
-              type="submit"
-              disabled={generating || !pasteText.trim()}
-              className="flex items-center justify-center gap-2 rounded-[6px] bg-[#2383E2] px-4 py-2.5 text-[14px] font-medium text-white transition-colors hover:bg-[#0077D4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2383E2] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {generating ? (
-                <>
-                  <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
-                  Generating...
-                </>
-              ) : (
-                'Generate from transcript'
-              )}
-            </button>
-          </div>
-        </form>
+      {generating && (
+        <p role="status" className="mt-3 text-center text-sm text-[#615D59]">
+          Generating your learning materials...
+        </p>
       )}
     </div>
   )

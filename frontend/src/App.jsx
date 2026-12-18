@@ -62,9 +62,9 @@ export default function App() {
   }
   const handleOpen = (id) => { deck.selectConversation(id); setMobileOpen(false) }
   const handleNew = () => { deck.startNewConversation(); setMobileOpen(false); setFollowUpOpen(false) }
-  const handleCreateFromComposer = (url, cardRange, pastedTranscript = null) => {
-    if (user) { deck.createDeck(url, cardRange, pastedTranscript); return }
-    sessionStorage.setItem('pending_flashcard_job', JSON.stringify({ youtube_url: url.trim(), card_range: cardRange, pasted_transcript: pastedTranscript || undefined }))
+  const handleCreateFromComposer = (url, cardRange) => {
+    if (user) { deck.createDeck(url, cardRange); return }
+    sessionStorage.setItem('pending_flashcard_job', JSON.stringify({ youtube_url: url.trim(), card_range: cardRange }))
     setSignInModalOpen(true)
   }
   const closeSignInModal = () => { sessionStorage.removeItem('pending_flashcard_job'); setSignInModalOpen(false) }
@@ -75,7 +75,7 @@ export default function App() {
     sessionStorage.removeItem('pending_flashcard_job')
     try {
       const pending = JSON.parse(raw)
-      if (isValidYouTubeUrl(pending.youtube_url)) void deck.createDeck(pending.youtube_url, pending.card_range || '1-10', pending.pasted_transcript || null)
+      if (isValidYouTubeUrl(pending.youtube_url)) void deck.createDeck(pending.youtube_url, pending.card_range || '1-10')
     } catch { /* ignore malformed pending job */ }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user])
@@ -138,8 +138,8 @@ export default function App() {
             )}
           </main>
           <div className="w-full">
-            <BottomComposer active={deck.activeId !== null} generating={deck.generating} transcriptError={deck.transcriptError} onCreate={handleCreateFromComposer} onNew={handleNew} />
-            {deck.error && <p className="mt-3 rounded-[8px] border border-[#E5A19E] bg-[#FFE2DD] px-4 py-3 text-center text-sm text-[#5D1715]">{deck.error}</p>}
+            <BottomComposer active={deck.activeId !== null} generating={deck.generating} onCreate={handleCreateFromComposer} onNew={handleNew} />
+            {deck.error && <p className="mt-3 rounded-[8px] border border-[rgba(55,53,47,0.16)] bg-[#F7F6F3] px-4 py-3 text-center text-sm text-[#37352F]">{deck.error}</p>}
           </div>
         </div>
       </div>

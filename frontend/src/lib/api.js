@@ -40,43 +40,60 @@ async function authFetch(path, { onAuthExpired, ...options } = {}) {
 }
 
 export class ApiError extends Error {
-  constructor(message, code, status) {
+  constructor(message, code, status, retryAfterSeconds = null) {
     super(message)
     this.name = 'ApiError'
     this.code = code || null
     this.status = status
+    this.retryAfterSeconds = retryAfterSeconds
   }
 }
 
+// User-facing copy keyed by backend error code. Raw backend messages are
+// never shown (they may contain provider/system details); unknown codes
+// fall back to a generic friendly message.
+const FRIENDLY_ERROR_MESSAGES = {
+  TRANSCRIPT_UNAVAILABLE: "Couldn't retrieve this video's transcript. Try another video.",
+  TRANSCRIPT_TIMEOUT: "Couldn't retrieve the transcript. Please try again.",
+  RATE_LIMITED: "You've reached your generation limit. Please try again later.",
+  INVALID_URL: 'Please enter a valid YouTube video URL.',
+  AI_GENERATION_FAILED: "Couldn't generate your content right now. Please try again.",
+  UNAUTHENTICATED: 'Please sign in again.',
+  INTERNAL_ERROR: 'Something went wrong. Please try again.',
+  SERVICE_UNAVAILABLE: 'Something went wrong. Please try again.',
+}
+
+const GENERIC_ERROR_MESSAGE = 'Something went wrong. Please try again.'
+
 // `detail` may be a plain string, a structured { code, message } object,
-// or a FastAPI validation array. Normalize all of them to { message, code }.
+// or a FastAPI validation array. Only the code is used — never the raw
+// backend message — and codeless errors use the caller's authored fallback.
 function normalizeErrorDetail(detail, fallback) {
-  if (typeof detail === 'string' && detail.trim()) {
-    return { message: detail, code: null }
-  }
-  if (Array.isArray(detail) && detail.length) {
-    const message = detail.map((item) => item?.msg).filter(Boolean).join(' ')
-    if (message) return { message, code: null }
-  }
-  if (detail && typeof detail === 'object') {
-    if (typeof detail.message === 'string' && detail.message.trim()) {
-      return {
-        message: detail.message,
-        code: typeof detail.code === 'string' ? detail.code : null,
-      }
+  let code = null
+  let retryAfterSeconds = null
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    if (typeof detail.code === 'string' && detail.code.trim()) {
+      code = detail.code
     }
-    if (typeof detail.detail === 'string' && detail.detail.trim()) {
-      return { message: detail.detail, code: null }
+    if (Number.isFinite(detail.retry_after_seconds)) {
+      retryAfterSeconds = detail.retry_after_seconds
     }
   }
-  return { message: fallback, code: null }
+  if (code) {
+    return {
+      message: FRIENDLY_ERROR_MESSAGES[code] || GENERIC_ERROR_MESSAGE,
+      code,
+      retryAfterSeconds,
+    }
+  }
+  return { message: fallback, code: null, retryAfterSeconds: null }
 }
 
 async function parseJson(response, fallback) {
   const data = await response.json().catch(() => null)
   if (!response.ok) {
-    const { message, code } = normalizeErrorDetail(data?.detail, fallback)
-    throw new ApiError(message, code, response.status)
+    const { message, code, retryAfterSeconds } = normalizeErrorDetail(data?.detail, fallback)
+    throw new ApiError(message, code, response.status, retryAfterSeconds)
   }
   return data
 }
@@ -107,19 +124,14 @@ export async function deleteConversationById(id, options = {}) {
   return true
 }
 
-export async function generateFlashcardDeck(youtubeUrl, cardRange, options = {}, pastedTranscript = null) {
-  // Only a paste-panel submission passes pastedTranscript. The first
-  // request for a plain URL must send only youtube_url and card_range:
-  // trim the paste and never send empty or URL-shaped values as a
-  // transcript (the backend applies the same ignore rule).
-  const pasted = typeof pastedTranscript === 'string' ? pastedTranscript.trim() : ''
-  const includePasted = Boolean(pasted) && !/^https?:\/\//i.test(pasted)
+export async function generateFlashcardDeck(youtubeUrl, cardRange, options = {}) {
+  // URL-only flow: the backend resolves the transcript automatically
+  // (Neon cache -> Monid) and passes it to the AI service.
   const response = await authFetch('/api/v1/flashcards/generate', {
     ...options,
     ...jsonPost({
       youtube_url: youtubeUrl,
       card_range: cardRange,
-      ...(includePasted ? { pasted_transcript: pasted } : {}),
     }),
   })
   const data = await parseJson(

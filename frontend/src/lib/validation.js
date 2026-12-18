@@ -1,5 +1,5 @@
 export const INVALID_YOUTUBE_URL_MESSAGE =
-  'Please enter a valid YouTube video link (e.g. https://youtube.com... or youtu.be/...)'
+  'Please enter a valid YouTube video URL.'
 
 export function isValidYouTubeUrl(url) {
   if (!url || typeof url !== 'string') return false
